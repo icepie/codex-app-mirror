@@ -39,6 +39,13 @@ def should_sync_asset(name: str) -> bool:
     return any(p.match(name) for p in ASSET_PATTERNS)
 
 
+def gitcode_asset_name(name: str) -> str:
+    # GitCode attachment filename rules reject "ChatGPT"; map delta prefix to "Codex".
+    if name.startswith("ChatGPT"):
+        return "Codex" + name[len("ChatGPT"):]
+    return name
+
+
 def http_json(method: str, url: str, headers: dict[str, str], payload: dict | None = None, timeout: int = 45) -> tuple[int, dict | list]:
     body = None
     req_headers = dict(headers)
@@ -182,7 +189,7 @@ def main() -> None:
 
     gc_release = ensure_gitcode_release(args.gitcode_repo, gitcode_token, tag, args.source_repo)
     existing_names = {a.get("name") for a in (gc_release.get("assets") or []) if a.get("name")}
-    pending = [a for a in assets if args.force or a["name"] not in existing_names]
+    pending = [a for a in assets if args.force or gitcode_asset_name(a["name"]) not in existing_names]
 
     print(f"[sync] {args.source_repo}@{tag} -> gitcode:{args.gitcode_repo}@{tag} (total={len(assets)}, existing={len(existing_names)}, pending={len(pending)})")
     if not pending:
@@ -191,12 +198,13 @@ def main() -> None:
 
     def process_asset(asset: dict, workdir: Path) -> tuple[str, int]:
         name = asset["name"]
+        target_name = gitcode_asset_name(name)
         digest = (asset.get("digest") or "").removeprefix("sha256:")
         dest = workdir / name
         download_and_verify(asset["browser_download_url"], dest, digest, github_token)
-        size = upload_gitcode_asset(args.gitcode_repo, gitcode_token, tag, dest, name)
+        size = upload_gitcode_asset(args.gitcode_repo, gitcode_token, tag, dest, target_name)
         dest.unlink(missing_ok=True)
-        return name, size
+        return target_name, size
 
     with tempfile.TemporaryDirectory(prefix="codex-sync-") as tmp:
         workdir = Path(tmp)
