@@ -1,0 +1,56 @@
+name: Sync ChatGPT APP (Win & Mac) to GitCode
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (or 'latest')"
+        required: false
+        default: "latest"
+      source_repo:
+        description: "Source GitHub repository"
+        required: false
+        default: "Wangnov/codex-app-mirror"
+      gitcode_repo:
+        description: "Target GitCode repository"
+        required: false
+        default: "icepie/codex-app-mirror"
+      force:
+        description: "Re-upload assets even if already present on GitCode"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: sync-codex-app-gitcode
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync Windows and macOS releases to GitCode
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          args=(
+            --source-repo "${{ inputs.source_repo || 'Wangnov/codex-app-mirror' }}"
+            --gitcode-repo "${{ inputs.gitcode_repo || 'icepie/codex-app-mirror' }}"
+            --tag "${{ inputs.tag || 'latest' }}"
+          )
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 scripts/sync-codex-app-gitcode.py "${args[@]}"
