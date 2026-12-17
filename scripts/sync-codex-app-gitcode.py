@@ -29,6 +29,7 @@ ASSET_PATTERNS = (
     re.compile(r"^OpenAI\.Codex_[^/]+\.Msix$"),
     re.compile(r"^Codex-darwin-(?:arm64|x64)-[^/]+\.zip$"),
     re.compile(r"^Codex-mac-(?:arm64|x64)\.dmg$"),
+    re.compile(r"^ChatGPT[0-9]+-[0-9]+-(?:arm64|x64)\.delta$"),
     re.compile(r"^release-manifest\.json$"),
     re.compile(r"^SHA256SUMS(?:-(?:windows|macos))?\.txt$"),
 )
