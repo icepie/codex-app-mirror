@@ -149,7 +149,7 @@ def upload_gitcode_asset(repo: str, token: str, tag: str, local_path: Path, file
             put_headers.setdefault("Content-Length", str(len(data)))
             req = urllib.request.Request(upload_url, data=data, headers=put_headers, method="PUT")
             with urllib.request.urlopen(req, timeout=300) as resp:
-                if resp.status not in (200, 201, 204):
+                if resp.status not in (200, 201, 203, 204):
                     raise RuntimeError(f"GitCode PUT upload failed for {file_name}: status={resp.status}")
             return len(data)
         except Exception:
