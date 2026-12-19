@@ -30,7 +30,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,4 +53,4 @@ jobs:
           if [ "${{ inputs.force }}" = "true" ]; then
             args+=(--force)
           fi
-          python3 scripts/sync-codex-app-gitcode.py "${args[@]}"
+          python3 -u scripts/sync-codex-app-gitcode.py "${args[@]}"
