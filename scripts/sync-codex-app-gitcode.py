@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
+import ssl
 import tempfile
 import time
 import urllib.error
@@ -44,6 +46,23 @@ def gitcode_asset_name(name: str) -> str:
     if name.startswith("ChatGPT"):
         return "Codex" + name[len("ChatGPT"):]
     return name
+
+
+def asset_priority(asset: dict) -> tuple[int, int, str]:
+    """Order core client installers and small files ahead of large legacy deltas."""
+    name = asset.get("name", "")
+    size = int(asset.get("size") or 0)
+    if name.startswith("SHA256SUMS") or name == "release-manifest.json":
+        return (0, size, name)
+    if name.endswith(".Msix") or name.startswith("Codex-darwin-"):
+        return (1, size, name)
+    if name.endswith(".delta"):
+        return (2, size, name)
+    return (3, size, name)
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
 
 
 def http_json(method: str, url: str, headers: dict[str, str], payload: dict | None = None, timeout: int = 45) -> tuple[int, dict | list]:
@@ -143,28 +162,57 @@ def download_and_verify(url: str, dest: Path, expected_sha256: str, github_token
     raise RuntimeError(f"Failed to download {url}")
 
 
+def stream_put_file(upload_url: str, local_path: Path, headers: dict[str, str], socket_timeout: int = 60) -> int:
+    parsed = urllib.parse.urlsplit(upload_url)
+    if parsed.scheme != "https":
+        raise RuntimeError(f"Unsupported upload URL scheme: {parsed.scheme}")
+    size = local_path.stat().st_size
+    req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    put_headers = dict(headers)
+    put_headers["Content-Length"] = str(size)
+    conn = http.client.HTTPSConnection(
+        parsed.hostname,
+        parsed.port or 443,
+        timeout=socket_timeout,
+        context=ssl.create_default_context(),
+    )
+    try:
+        conn.putrequest("PUT", req_path)
+        for k, v in put_headers.items():
+            conn.putheader(k, str(v))
+        conn.endheaders()
+        with local_path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        resp = conn.getresponse()
+        body = resp.read(512)
+        if resp.status not in (200, 201, 203, 204):
+            raise RuntimeError(f"GitCode PUT upload failed: status={resp.status} body={body[:200]!r}")
+        return size
+    finally:
+        conn.close()
+
+
 def upload_gitcode_asset(repo: str, token: str, tag: str, local_path: Path, file_name: str) -> int:
     headers = {"PRIVATE-TOKEN": token, "Accept": "application/json"}
     q = urllib.parse.urlencode({"file_name": file_name})
     info_url = f"{GITCODE_API}/repos/{repo.strip('/')}/releases/{urllib.parse.quote(tag, safe='')}/upload_url?{q}"
-    data = local_path.read_bytes()
     for attempt in range(4):
         try:
             _, info = http_json("GET", info_url, headers)
             assert isinstance(info, dict)
             upload_url = info["url"]
             put_headers = dict(info.get("headers") or {})
-            put_headers.setdefault("Content-Length", str(len(data)))
-            req = urllib.request.Request(upload_url, data=data, headers=put_headers, method="PUT")
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                if resp.status not in (200, 201, 203, 204):
-                    raise RuntimeError(f"GitCode PUT upload failed for {file_name}: status={resp.status}")
-            return len(data)
-        except Exception:
+            return stream_put_file(upload_url, local_path, put_headers)
+        except Exception as e:
             if attempt == 3:
                 raise
+            log(f"[retry upload] {file_name} attempt {attempt + 1}/4 failed: {e}")
             time.sleep(2 * (attempt + 1))
-    return len(data)
+    return local_path.stat().st_size
 
 
 def main() -> None:
@@ -173,7 +221,7 @@ def main() -> None:
     parser.add_argument("--gitcode-repo", default=DEFAULT_GITCODE_REPO)
     parser.add_argument("--tag", default="latest")
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
 
     gitcode_token = os.environ.get("GITCODE_TOKEN", "").strip()
@@ -189,32 +237,42 @@ def main() -> None:
 
     gc_release = ensure_gitcode_release(args.gitcode_repo, gitcode_token, tag, args.source_repo)
     existing_names = {a.get("name") for a in (gc_release.get("assets") or []) if a.get("name")}
-    pending = [a for a in assets if args.force or gitcode_asset_name(a["name"]) not in existing_names]
+    pending = sorted(
+        (a for a in assets if args.force or gitcode_asset_name(a["name"]) not in existing_names),
+        key=asset_priority,
+    )
 
-    print(f"[sync] {args.source_repo}@{tag} -> gitcode:{args.gitcode_repo}@{tag} (total={len(assets)}, existing={len(existing_names)}, pending={len(pending)})")
+    log(f"[sync] {args.source_repo}@{tag} -> gitcode:{args.gitcode_repo}@{tag} (total={len(assets)}, existing={len(existing_names)}, pending={len(pending)})")
     if not pending:
-        print("[sync] Already up to date.")
+        log("[sync] Already up to date.")
         return
 
-    def process_asset(asset: dict, workdir: Path) -> tuple[str, int]:
+    def process_asset(asset: dict, workdir: Path) -> tuple[str, int, float]:
         name = asset["name"]
         target_name = gitcode_asset_name(name)
         digest = (asset.get("digest") or "").removeprefix("sha256:")
         dest = workdir / name
-        download_and_verify(asset["browser_download_url"], dest, digest, github_token)
-        size = upload_gitcode_asset(args.gitcode_repo, gitcode_token, tag, dest, target_name)
-        dest.unlink(missing_ok=True)
-        return target_name, size
+        t0 = time.monotonic()
+        log(f"[start] {target_name} ({int(asset.get('size') or 0) / (1 << 20):.1f} MiB)")
+        try:
+            dl_size = download_and_verify(asset["browser_download_url"], dest, digest, github_token)
+            t1 = time.monotonic()
+            log(f"[downloaded] {target_name} ({dl_size / (1 << 20):.1f} MiB in {t1 - t0:.1f}s)")
+            size = upload_gitcode_asset(args.gitcode_repo, gitcode_token, tag, dest, target_name)
+            return target_name, size, time.monotonic() - t1
+        finally:
+            dest.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="codex-sync-") as tmp:
         workdir = Path(tmp)
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futures = {pool.submit(process_asset, a, workdir): a["name"] for a in pending}
             for fut in as_completed(futures):
-                name, size = fut.result()
-                print(f"[uploaded] {name} ({size} bytes)")
+                name, size, up_s = fut.result()
+                mbps = (size / (1 << 20)) / max(up_s, 0.01)
+                log(f"[uploaded] {name} ({size / (1 << 20):.1f} MiB in {up_s:.1f}s, {mbps:.1f} MiB/s)")
 
-    print("[sync] Done.")
+    log("[sync] Done.")
 
 
 if __name__ == "__main__":
